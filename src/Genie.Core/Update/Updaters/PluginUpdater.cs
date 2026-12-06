@@ -15,9 +15,8 @@ namespace Genie.Core.Update.Updaters;
 /// endpoint. Apply downloads the asset matching the feed's <see cref="FeedEntry.AssetPattern"/>,
 /// SHA256-fingerprints it for the audit log, and (if the plugin is currently
 /// loaded) unloads via <see cref="PluginManager.Unload"/> before writing the
-/// new DLL to the Plugins folder. Reloading is the caller's choice — Apply
-/// returns success once the file is on disk, and the GUI can offer
-/// "Reload now" or leave it for the next session.</para>
+/// new DLL to the Plugins folder. Apply reloads a previously loaded DLL once
+/// after the write, even if it supplied multiple plugin registrations.</para>
 ///
 /// <para><b>Trust model in v1.</b> HTTPS-only and GitHub-hosts-only: the
 /// source's <c>GithubHttp</c> refuses the asset URL, or any redirect hop, that
@@ -145,53 +144,61 @@ public sealed class PluginUpdater : IUpdater
         }
 
         var sha256   = ComputeSha256(bytes);
-        Directory.CreateDirectory(_pluginsDir);
 
-        // The asset name comes from the remote release. This routine writes the file
-        // and then LOADS it, so a name that escapes the Plugins folder is arbitrary
-        // code at an attacker-chosen path, not just a stray write.
-        if (!FeedPath.TryResolveUnder(_pluginsDir, asset.Name, allowSubdirectories: false, out var localPath))
+        var localPath = InstalledPath(assetName, asset.Name);
+        if (localPath is null)
         {
-            var refusal = $"Refused '{asset.Name}': a plugin asset must be a plain filename in the Plugins folder.";
+            var refusal = $"Cannot select a unique file in the Plugins folder for '{asset.Name}'.";
             return new UpdateApplyResult(false, refusal, new[] { refusal });
         }
 
-        // Unload first if the plugin is currently loaded — releases the file
-        // lock so the write succeeds on Windows. Best-effort: if Unload fails
-        // we still try to write, since the file may just not be locked.
+        var staged = Path.Combine(_pluginsDir, Path.GetRandomFileName() + ".tmp");
+        var loaded = _manager?.PluginsFromFile(localPath).ToDictionary(p => p.Id, p => p.Enabled,
+            StringComparer.OrdinalIgnoreCase) ?? new();
         var wasLoaded = false;
-        var pluginId  = (string?)null;
-        if (_manager is not null && File.Exists(localPath) && _manager.IsFileLoaded(localPath))
+        bool Reload()
         {
-            pluginId  = _manager.Plugins.FirstOrDefault(p => string.Equals(
-                Path.GetFileName(localPath),
-                Path.GetFileName(_feed.AssetPattern),
-                StringComparison.OrdinalIgnoreCase))?.Id;
-
-            if (pluginId is not null)
-            {
-                progress?.Report(new UpdateProgress(0, 1, _feed.Name, "unloading", Indeterminate: true));
-                wasLoaded = _manager.Unload(pluginId);
-            }
+            if (_manager is null || !_manager.LoadFile(localPath)) return false;
+            foreach (var plugin in _manager.PluginsFromFile(localPath))
+                if (loaded.TryGetValue(plugin.Id, out var enabled)) plugin.Enabled = enabled;
+            return true;
         }
 
         try
         {
+            Directory.CreateDirectory(_pluginsDir);
+            if (File.Exists(localPath) && File.GetAttributes(localPath).HasFlag(FileAttributes.ReadOnly))
+                throw new IOException("The installed file is read-only.");
+
             progress?.Report(new UpdateProgress(0, 1, asset.Name, "writing", Indeterminate: true));
-            File.WriteAllBytes(localPath, bytes);
+            File.WriteAllBytes(staged, bytes);
+            if (!OperatingSystem.IsWindows() && File.Exists(localPath))
+                File.SetUnixFileMode(staged, File.GetUnixFileMode(localPath));
+
+            if (loaded.Count > 0)
+            {
+                progress?.Report(new UpdateProgress(0, 1, _feed.Name, "unloading", Indeterminate: true));
+                foreach (var id in loaded.Keys)
+                    wasLoaded |= _manager!.Unload(id);
+            }
+            File.Move(staged, localPath, overwrite: true);
         }
         catch (Exception ex)
         {
-            return new UpdateApplyResult(false, $"Write to '{localPath}' failed: {ex.Message}", new[] { ex.Message });
+            var message = $"Write to '{localPath}' failed: {ex.Message}";
+            if (wasLoaded && !Reload()) message += " Could not reload the original plugin.";
+            return new UpdateApplyResult(false, message, new[] { message });
+        }
+        finally
+        {
+            try { File.Delete(staged); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
-        // Reload if it was loaded before — keep the running session functional
-        // without forcing a restart.
         var reloaded = false;
-        if (wasLoaded && _manager is not null)
+        if (wasLoaded)
         {
             progress?.Report(new UpdateProgress(1, 1, _feed.Name, "reloading", Indeterminate: true));
-            reloaded = _manager.LoadFile(localPath);
+            reloaded = Reload();
         }
 
         var summary = reloaded
@@ -233,6 +240,32 @@ public sealed class PluginUpdater : IUpdater
             .Replace("{arch}", arch, StringComparison.OrdinalIgnoreCase);
     }
 
+    // Match the feed case-insensitively, as release assets are matched. Older
+    // installs used the release asset's spelling on disk. Prefer an exact file
+    // and never guess between two existing case variants.
+    private string? InstalledPath(string configuredName, string? releaseName = null)
+    {
+        if (!FeedPath.TryResolveUnder(_pluginsDir, configuredName, allowSubdirectories: false, out var configured))
+            return null;
+        if (File.Exists(configured)) return configured;
+
+        var destination = configured;
+        if (releaseName is not null &&
+            !FeedPath.TryResolveUnder(_pluginsDir, releaseName, allowSubdirectories: false, out destination))
+            return null;
+        if (!Directory.Exists(_pluginsDir)) return destination;
+
+        try
+        {
+            var matches = Directory.EnumerateFiles(_pluginsDir)
+                .Where(path => string.Equals(Path.GetFileName(path), configuredName, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            return matches.Length switch { 0 => destination, 1 => matches[0], _ => null };
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
     /// <summary>
     /// Best-effort installed-version lookup. Prefers a loaded plugin's
     /// declared <see cref="Genie.Plugins.IGeniePlugin.Version"/>; falls back
@@ -242,23 +275,17 @@ public sealed class PluginUpdater : IUpdater
     private string? ResolveInstalledVersion()
     {
         var assetName = ResolveAssetName(_feed.AssetPattern);
-        if (!FeedPath.TryResolveUnder(_pluginsDir, assetName, allowSubdirectories: false, out var localPath))
-            return null;   // an unusable pattern has nothing installed under it
+        var localPath = InstalledPath(assetName);
+        if (localPath is null) return null;
 
         // 1. Loaded plugin (most authoritative — Version is what the plugin
         // declares in its own Id metadata, not the assembly version).
-        if (_manager is not null && File.Exists(localPath))
-        {
-            var byPath = _manager.Plugins.FirstOrDefault(p => string.Equals(
-                Path.GetFileName(localPath),
-                assetName,
-                StringComparison.OrdinalIgnoreCase));
-            if (byPath is not null) return byPath.Version;
-        }
-
-        // 2. File exists but isn't loaded — read its FileVersion.
         if (File.Exists(localPath))
         {
+            var loaded = _manager?.PluginsFromFile(localPath).FirstOrDefault();
+            if (loaded is not null) return loaded.Version;
+
+            // The file is installed but unloaded.
             try
             {
                 var fvi = FileVersionInfo.GetVersionInfo(localPath);

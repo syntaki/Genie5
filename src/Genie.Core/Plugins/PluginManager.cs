@@ -69,17 +69,21 @@ public sealed class PluginManager
     }
 
     /// <summary>True if any loaded plugin came from this DLL path.</summary>
-    public bool IsFileLoaded(string dllPath)
+    public bool IsFileLoaded(string dllPath) => PluginsFromFile(dllPath).Any();
+
+    internal IEnumerable<IGeniePlugin> PluginsFromFile(string dllPath)
     {
         var full = Path.GetFullPath(dllPath);
-        return _pluginFiles.Values.Any(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase));
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return _plugins.Where(plugin => _pluginFiles.TryGetValue(plugin.Id, out var path)
+            && string.Equals(path, full, comparison));
     }
 
     private void LoadAssembly(string dllPath)
     {
         var fullPath = Path.GetFullPath(dllPath);
-        var alc = new PluginLoadContext(dllPath);
-        var asm = alc.LoadFromAssemblyPath(dllPath);
+        var alc = PluginLoadContext.Open(fullPath, out var asm);
         var loadedAny = false;
 
         foreach (var type in asm.GetTypes())
@@ -120,7 +124,7 @@ public sealed class PluginManager
         _plugins.Remove(plugin);
         _pluginFiles.Remove(id);
 
-        if (_pluginContexts.Remove(id, out var alc))
+        if (_pluginContexts.Remove(id, out var alc) && !_pluginContexts.ContainsValue(alc))
         {
             try { alc.Unload(); } catch { /* best-effort; GC finishes the unload */ }
         }
@@ -162,7 +166,7 @@ public sealed class PluginManager
         _plugins.Clear();
         // Unload DLL-loaded plugins' contexts. Best-effort: if a plugin leaked a
         // reference the context won't collect immediately, but Unload starts it.
-        foreach (var alc in _pluginContexts.Values) { try { alc.Unload(); } catch { } }
+        foreach (var alc in _pluginContexts.Values.Distinct()) { try { alc.Unload(); } catch { } }
         _pluginContexts.Clear();
         _pluginFiles.Clear();
     }
